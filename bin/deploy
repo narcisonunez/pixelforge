@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+HOST="${DEPLOY_HOST:-root@64.225.51.224}"
+KEY="${DEPLOY_KEY:-$HOME/.ssh/pixelforge_do}"
+COMPOSE="docker compose -f compose.production.yaml"
+
+rsync -az --delete -e "ssh -i $KEY" \
+    --exclude node_modules --exclude vendor --exclude .git --exclude .env --exclude .deploy-credentials \
+    --exclude public/hot --exclude public/build --exclude 'storage/logs/*' --exclude 'storage/framework/*/*' \
+    ./ "$HOST:/opt/pixelforge/"
+
+ssh -i "$KEY" "$HOST" "cd /opt/pixelforge \
+    && $COMPOSE build web \
+    && $COMPOSE run --rm web php artisan migrate --force \
+    && $COMPOSE up -d --remove-orphans"
