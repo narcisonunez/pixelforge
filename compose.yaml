@@ -1,0 +1,75 @@
+name: pixelforge
+
+x-app: &app
+    build:
+        context: .
+        dockerfile: docker/Dockerfile
+    image: pixelforge-app:dev
+    working_dir: /var/www/html
+    volumes:
+        - .:/var/www/html
+        - node_modules:/var/www/html/node_modules
+    depends_on:
+        pgsql:
+            condition: service_healthy
+
+services:
+    app:
+        <<: *app
+        command: php artisan serve --host=0.0.0.0 --port=8000
+        ports:
+            - '${APP_PORT:-8088}:8000'
+
+    queue:
+        <<: *app
+        command: php artisan queue:listen --tries=0 --timeout=60
+
+    scheduler:
+        <<: *app
+        command: php artisan schedule:work
+
+    vite:
+        <<: *app
+        command: sh -c "npm ci --no-audit --no-fund && npm run dev"
+        environment:
+            VITE_HOST: 0.0.0.0
+            VITE_HMR_HOST: localhost
+            VITE_PORT: ${VITE_PORT:-5179}
+        ports:
+            - '${VITE_PORT:-5179}:${VITE_PORT:-5179}'
+
+    pgsql:
+        image: postgres:18-alpine
+        environment:
+            POSTGRES_DB: ${DB_DATABASE:-pixelforge}
+            POSTGRES_USER: ${DB_USERNAME:-pixelforge}
+            POSTGRES_PASSWORD: ${DB_PASSWORD:-secret}
+        volumes:
+            - pgsql:/var/lib/postgresql
+            - ./docker/pgsql/create-testing-database.sql:/docker-entrypoint-initdb.d/10-create-testing-database.sql:ro
+        ports:
+            - '127.0.0.1:${FORWARD_DB_PORT:-54320}:5432'
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'pg_isready',
+                    '-q',
+                    '-d',
+                    '${DB_DATABASE:-pixelforge}',
+                    '-U',
+                    '${DB_USERNAME:-pixelforge}',
+                ]
+            interval: 2s
+            timeout: 5s
+            retries: 20
+
+    tunnel:
+        image: cloudflare/cloudflared:2025.11.1
+        profiles: [tunnel]
+        command: tunnel --no-autoupdate --url http://app:8000
+        depends_on: [app]
+
+volumes:
+    pgsql:
+    node_modules:
