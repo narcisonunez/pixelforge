@@ -68,4 +68,13 @@ docker compose exec vite npx vp check && docker compose exec vite npx vue-tsc --
 
 ## Deploying
 
-Any host with PHP 8.4+, Postgres, a queue worker and the scheduler works (for example Laravel Cloud with a worker and the scheduler enabled). Use a separate Pixelforge API key per environment, so each environment gets its own webhooks and `/v1/usage` matches its own records.
+Production is a DigitalOcean droplet running `compose.production.yaml` (FrankenPHP with automatic HTTPS, a queue worker, the scheduler and Postgres). It deploys a pushed commit, never the local working tree:
+
+```bash
+git push
+./bin/deploy            # deploys HEAD; or ./bin/deploy <sha|tag>
+```
+
+The script checks out that commit on the server, builds the image, runs migrations and restarts the containers. Secrets live only in `/opt/pixelforge/.env` on the server.
+
+Use a separate Pixelforge API key per environment, so each environment gets its own webhooks and `/v1/usage` matches its own records.

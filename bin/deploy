@@ -3,14 +3,20 @@ set -e
 
 HOST="${DEPLOY_HOST:-root@64.225.51.224}"
 KEY="${DEPLOY_KEY:-$HOME/.ssh/pixelforge_do}"
+REF="${1:-HEAD}"
+SHA="$(git rev-parse --verify "$REF^{commit}")"
 COMPOSE="docker compose -f compose.production.yaml"
 
-rsync -az --delete -e "ssh -i $KEY" \
-    --exclude node_modules --exclude vendor --exclude .git --exclude .env --exclude .deploy-credentials \
-    --exclude public/hot --exclude public/build --exclude 'storage/logs/*' --exclude 'storage/framework/*/*' \
-    ./ "$HOST:/opt/pixelforge/"
+if [ -z "$(git branch -r --contains "$SHA")" ]; then
+    echo "Commit $SHA is not on GitHub yet. Push it first." >&2
+    exit 1
+fi
+
+echo "Deploying $(git log -1 --format='%h %s' "$SHA")"
 
 ssh -i "$KEY" "$HOST" "cd /opt/pixelforge \
+    && git fetch --quiet origin \
+    && git checkout --quiet --force $SHA \
     && $COMPOSE build web \
     && $COMPOSE run --rm web php artisan migrate --force \
     && $COMPOSE up -d --remove-orphans"
