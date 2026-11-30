@@ -1,80 +1,100 @@
 # PromptForge
 
-Image generation on top of the Pixelforge API: Laravel 13, Vue 3, Inertia 3, Tailwind 4, Postgres.
+Image generation on top of the Pixelforge API. Laravel 13, Vue 3, Inertia 3, Tailwind 4, Postgres.
 
-Users write a prompt, see a price range before submitting, watch the generation move through its states, and are charged exactly Pixelforge's cost plus 25% once it finishes. Failed generations are free. Operators get a daily/per-user profit report reconciled against `GET /v1/usage`.
+You write a prompt, see a price range, and pay Pixelforge's cost plus 25% when the image is done. Failed generations are free. Operators get a profit report.
 
-## Running it
+Buying credits is simulated: no payment is taken.
 
-Everything runs in Docker (PHP 8.5, Node 24, Postgres 18):
+## Setup
+
+You only need Docker.
 
 ```bash
 cp .env.example .env
-docker compose up -d --build
-docker compose exec app composer install
-docker compose exec app php artisan key:generate
-docker compose exec app php artisan migrate --seed
+docker compose build
+docker compose run --rm app composer install
+docker compose run --rm app php artisan key:generate
+docker compose run --rm app php artisan migrate --seed
+docker compose up -d
 ```
 
-- App: http://localhost:8088 (`admin@example.com` / `password` is an operator, `test@example.com` / `password` a regular user; both start with $10)
-- Vite dev server: port 5179
-- Postgres: `127.0.0.1:54320`
-- `queue` and `scheduler` containers run the queue worker and `pixelforge:reconcile` every minute
+Open http://localhost:8088. The first start takes a bit longer while `vite` installs packages.
 
-Set `PIXELFORGE_API_KEY` and `PIXELFORGE_WEBHOOK_SECRET` in `.env`. To receive webhooks locally:
+| User                | Password   | Role     |
+| ------------------- | ---------- | -------- |
+| `test@example.com`  | `password` | User     |
+| `admin@example.com` | `password` | Operator |
+
+Both start with $10. Postgres is on `127.0.0.1:54320`.
+
+## Trying it
+
+To generate images, set `PIXELFORGE_API_KEY` in `.env`. Without it you can still sign in, buy credits and see price estimates.
+
+1. Sign in as the test user.
+2. Write a prompt and pick low quality (the cheapest). The price range updates as you type.
+3. Click Generate and watch the status change.
+4. Check **Credits**: a hold, its release and the final charge.
+5. Sign in as the operator and open `/admin/report`.
+
+### Webhooks
+
+Optional. Without them, status updates arrive by polling, a few minutes late.
 
 ```bash
-docker compose --profile tunnel up tunnel   # prints a https://….trycloudflare.com URL
+docker compose --profile tunnel up tunnel
 ```
 
-Use `<that URL>/webhooks/pixelforge` as the key's webhook URL in the Pixelforge dashboard.
+Set `<tunnel URL>/webhooks/pixelforge` as the webhook URL in the Pixelforge dashboard, and copy the signing secret to `PIXELFORGE_WEBHOOK_SECRET`.
 
-Tests run against a separate Postgres database:
+## Tests
+
+With the containers running. No API key needed.
 
 ```bash
 docker compose exec app php artisan test
 docker compose exec app vendor/bin/phpstan analyse
-docker compose exec vite npx vp check && docker compose exec vite npx vue-tsc --noEmit
+docker compose exec app vendor/bin/pint --test
+docker compose exec vite npx vp check
+docker compose exec vite npx vue-tsc --noEmit
 ```
 
-## How money works
+## Design notes
 
-- **Integer nanodollars everywhere** (`App\Billing\Nanodollars`). Pixelforge reports costs with 9 decimals, so every amount is a whole number of nanodollars and no floats are involved, in PHP or in the browser (`resources/js/lib/money.ts` uses `BigInt`).
-- **Provider cost** = Σ tokens × rate per 1M tokens (`App\Billing\Pricing`). It uses the `rates` returned on the generation, which Pixelforge fixes at creation, not the current price list.
-- **User price** = provider cost × 1.25, rounded up to the nanodollar. With today's rates every cost is a multiple of 2,500 nanodollars, so the markup is exact and the rounding never actually triggers. The markup is stored on each generation, so changing it later doesn't affect generations already running.
-- **Estimate**: output and reference-image tokens are exact. Text tokens are within ±15% of `ceil(chars / 4)`, counting Unicode characters, not bytes. Reasoning tokens fall in a range set by the quality. The UI shows the min–max range.
-- **Balances use a ledger** (`credit_transactions`). On submit, the maximum possible price is held. When the generation finishes, the hold is released and the exact price is charged. If it fails, the hold is released. A unique index on `(generation_id, type)` makes a double charge impossible even if the application logic were wrong. `users.balance_nanos` is a cached sum, updated under a row lock in the same transaction.
+**Money**
 
-## How it copes with Pixelforge
+- Amounts are integer nanodollars, in PHP and in the browser. No floats.
+- Cost is calculated with the rates Pixelforge fixed on that generation. The price adds the markup, rounded up.
+- Submitting holds the maximum estimate. When it finishes, the hold is released and the exact price charged.
+- Balances come from a ledger. A unique index on `(generation_id, type)` prevents double charges.
 
-**Submitting** (`App\Jobs\SubmitGeneration`)
+**Pixelforge**
 
-- The generation row is created _before_ calling Pixelforge, and its UUID is sent both as the `Idempotency-Key` and in `metadata`. A webhook that arrives before the create request returns can still be matched to it.
-- `rate_limit_exceeded` and `concurrency_limit_exceeded` re-queue the job after `Retry-After`. The job also checks our own queued/processing count first, so it doesn't spend requests from the 60/min budget when all 3 slots are busy.
-- `overloaded` backs off exponentially and gives up after 5 attempts. Nothing was created and the user isn't charged.
-- Timeouts and connection errors are ambiguous: Pixelforge may or may not have created the generation. The generation is flagged `submission_uncertain` and retried with the same idempotency key, and it is never failed locally because it may be running and billable.
-- Content-policy rejections and the daily quota fail immediately with a clear message.
+- Each generation is saved before calling the API. Its UUID is the idempotency key.
+- Rate and concurrency limits re-queue the job. `overloaded` backs off and gives up after 5 tries.
+- A timeout may or may not have created the generation, so it is retried with the same key.
+- Webhooks are signature-checked and deduplicated, and status only moves forward.
+- `pixelforge:reconcile` runs every minute to catch missed webhooks.
 
-**Webhooks** (`App\Generations\WebhookProcessor`, `App\Generations\GenerationSync`)
+**Report**
 
-- The HMAC signature is checked over the raw body with a constant-time comparison, and timestamps older than 5 minutes are rejected.
-- Events are deduplicated by event id (unique index, `insert … on conflict do nothing`). The insert and the state change happen in the same transaction: if processing fails, the event isn't recorded, we return 500, and Pixelforge retries.
-- States only move forward: pending → queued → processing → succeeded/failed. A late `processing` after `succeeded` is ignored, and final states never change. The generation row is locked while an event is applied.
-- **Reconciliation** (`pixelforge:reconcile`, every minute): delivery isn't guaranteed, so generations whose last update is more than 2 minutes old are polled with `GET /v1/generations/{id}`. Generations that were never accepted are resubmitted. It is the same idempotent `GenerationSync::apply` the webhooks use.
-
-## Admin report
-
-`/admin/report` (operators only) shows credit spend, provider cost and profit per day, per user, and per day × user. Days are bucketed by the **UTC day the generation completed**, which is how Pixelforge bills. Each day is compared with what `GET /v1/usage` reports for this API key, and mismatches are flagged.
+`/admin/report` groups by the UTC day a generation completed and compares each day with `GET /v1/usage`.
 
 ## Deploying
 
-Production is a DigitalOcean droplet running `compose.production.yaml` (FrankenPHP with automatic HTTPS, a queue worker, the scheduler and Postgres). It deploys a pushed commit, never the local working tree:
+A DigitalOcean droplet running `compose.production.yaml`. Secrets live in `/opt/pixelforge/.env` on the server.
 
 ```bash
 git push
-./bin/deploy            # deploys HEAD; or ./bin/deploy <sha|tag>
+./bin/deploy            # HEAD, or ./bin/deploy <sha|tag>
 ```
 
-The script checks out that commit on the server, builds the image, runs migrations and restarts the containers. Secrets live only in `/opt/pixelforge/.env` on the server.
+To make someone an operator, run this on the server in `/opt/pixelforge`:
 
-Use a separate Pixelforge API key per environment, so each environment gets its own webhooks and `/v1/usage` matches its own records.
+```bash
+docker compose -f compose.production.yaml exec web php artisan tinker \
+    --execute 'App\Models\User::where("email", "you@example.com")->update(["is_admin" => true]);'
+```
+
+Use a different Pixelforge API key per environment, so webhooks and usage don't mix.
