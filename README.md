@@ -6,6 +6,12 @@ You write a prompt, see a price range, and pay Pixelforge's cost plus 25% when t
 
 Buying credits is simulated: no payment is taken.
 
+## Live demo
+
+https://pixelforge.narcisonunez.com
+
+Register, add credits on **Credits**, then generate. The accounts listed under Setup are for local use only.
+
 ## Setup
 
 You only need Docker.
